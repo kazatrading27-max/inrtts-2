@@ -21,6 +21,7 @@ from indextts.gpt.model_v2 import UnifiedVoice
 from indextts.utils.maskgct_utils import build_semantic_model, build_semantic_codec
 from indextts.utils.checkpoint import load_checkpoint
 from indextts.utils.front import TextNormalizer, TextTokenizer
+from indextts.tail_guard import stop_at_long_silence
 
 from indextts.s2mel.modules.commons import load_checkpoint2, MyModel
 from indextts.s2mel.modules.bigvgan import bigvgan
@@ -34,6 +35,15 @@ from transformers import SeamlessM4TFeatureExtractor
 import random
 import numpy as np
 import torch.nn.functional as F
+
+# Optional tail guard (2026-11-29): truncate the code stream at the first long
+# run of silence codes, BEFORE the vocoder, so a resumed-after-pause junk tail is
+# never synthesised. 0 = disabled (default: behaviour identical to before).
+# Value is in codes (1 code = 20 ms): 50 = 1.0 s, 100 = 2.0 s.
+try:
+    _STOP_ON_SILENCE_TOKENS = int(os.environ.get("INDEXTTS_STOP_ON_SILENCE_TOKENS", "0") or 0)
+except (TypeError, ValueError):
+    _STOP_ON_SILENCE_TOKENS = 0
 
 
 def set_seed(seed: int):
@@ -748,6 +758,18 @@ class IndexTTS2:
                         f"Consider reducing `max_text_tokens_per_segment`({max_text_tokens_per_segment}).",
                         category=RuntimeWarning
                     )
+
+                # --- OPTIONAL tail guard: stop at the first long silence run ---
+                # Measured on the live API (2026-11-29): after a line the model can
+                # emit 2-6 s of silence and then RESUME for 5-9 s of junk codes.
+                # Cutting here (before the vocoder) prevents that junk from ever
+                # being synthesised. Must run BEFORE remove_long_silence, which
+                # collapses those runs to 10 codes and would hide them.
+                if _STOP_ON_SILENCE_TOKENS > 0:
+                    codes, _n_cut = stop_at_long_silence(codes, max_run=_STOP_ON_SILENCE_TOKENS)
+                    if verbose and _n_cut:
+                        print(f"[tail-guard] cut {_n_cut} row(s) at the first "
+                              f">= {_STOP_ON_SILENCE_TOKENS}-code ({_STOP_ON_SILENCE_TOKENS * 0.02:.1f}s) silence run")
 
                 # --- APPLY remove_long_silence BEFORE VOCODER ---
                 # This strips dead-air loop tokens (Token 52) before they waste s2mel and BigVGAN compute time.
