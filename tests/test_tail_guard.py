@@ -104,3 +104,20 @@ def test_guard_is_wired_before_remove_long_silence_and_env_gated():
     i_rls = src.index("self.remove_long_silence(codes")
     assert i_guard < i_rls, "tail guard must run before remove_long_silence"
     assert "if _STOP_ON_SILENCE_TOKENS > 0:" in src[i_guard - 200:i_guard], "must stay env-gated"
+
+
+def test_stats_explain_a_no_op():
+    """Without this, "guard loaded but nothing matched" looks identical to
+    "guard not loaded" - which is exactly what a silent server gives you."""
+    st = {}
+    body = [10] + [SILENT_TOKEN] * 40 + [11]
+    out, n = stop_at_long_silence(codes([body]), max_run=100, stats=st)
+    assert n == 0 and out is not None
+    assert st == {"rows_cut": 0, "max_run": 40}
+
+
+def test_stats_report_a_cut():
+    st = {}
+    body = [10, 11] + [SILENT_TOKEN] * 120 + [99]
+    out, n = stop_at_long_silence(codes([body]), max_run=100, stats=st)
+    assert n == 1 and st["rows_cut"] == 1 and st["max_run"] == 120

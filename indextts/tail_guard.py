@@ -24,7 +24,8 @@ CODE_SECONDS = 0.020  # 1 code = 20 ms (code_lens * 1.72 frames @ 22.05 kHz/256 
 
 def stop_at_long_silence(codes: torch.Tensor, max_run: int = 100, keep_run: int = 10,
                          silent_token: int = SILENT_TOKEN,
-                         stop_token: int = STOP_TOKEN) -> tuple[torch.Tensor, int]:
+                         stop_token: int = STOP_TOKEN,
+                         stats: dict | None = None) -> tuple[torch.Tensor, int]:
     """Truncate every row at the first run of >= ``max_run`` silence codes.
 
     Args:
@@ -32,6 +33,8 @@ def stop_at_long_silence(codes: torch.Tensor, max_run: int = 100, keep_run: int 
         max_run: minimum run length to act on, in codes (100 = 2.0 s). <= 0 disables.
         keep_run: silence codes kept after the cut so the ending still decays.
         silent_token / stop_token: code ids from the checkpoint config.
+        stats: optional dict filled with ``{"rows_cut": int, "max_run": int}`` so a
+            caller can log WHY nothing happened (no long run vs disabled).
 
     Returns:
         ``(codes, n_rows_cut)``. When nothing qualifies the *same* tensor object is
@@ -40,25 +43,30 @@ def stop_at_long_silence(codes: torch.Tensor, max_run: int = 100, keep_run: int 
     A run is only considered when at least one non-silent code precedes it: a
     leading pause can therefore never delete the whole utterance.
     """
+    if stats is not None:
+        stats.setdefault("rows_cut", 0)
+        stats.setdefault("max_run", 0)
     if max_run <= 0 or not isinstance(codes, torch.Tensor) or codes.numel() == 0:
         return codes, 0
 
     rows: list[torch.Tensor] = []
     cut_rows = 0
+    longest = 0
     for r in range(codes.shape[0]):
         row = codes[r]
         stop_idx = (row == stop_token).nonzero(as_tuple=False)
         end = int(stop_idx[0]) if stop_idx.numel() else int(row.numel())
         quiet = (row[:end] == silent_token).tolist()
 
-        cut, run, seen_content = end, 0, False
+        cut, run, seen_content, decided = end, 0, False, False
         for i, is_silent in enumerate(quiet):
             if is_silent:
                 run += 1
-                if run >= max_run and seen_content:
+                longest = max(longest, run)
+                if not decided and run >= max_run and seen_content:
                     # keep_run silence codes for a natural decay, never past the run
                     cut = min(i + 1, max(0, i - run + 1 + keep_run))
-                    break
+                    decided = True          # keep counting this run for the stats
             else:
                 run = 0
                 seen_content = True
@@ -66,6 +74,10 @@ def stop_at_long_silence(codes: torch.Tensor, max_run: int = 100, keep_run: int 
         if cut < end:
             cut_rows += 1
         rows.append(row[:cut])
+
+    if stats is not None:
+        stats["max_run"] = max(stats.get("max_run", 0), longest)
+        stats["rows_cut"] = stats.get("rows_cut", 0) + cut_rows
 
     if cut_rows == 0:
         return codes, 0

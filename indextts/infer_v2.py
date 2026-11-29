@@ -766,10 +766,15 @@ class IndexTTS2:
                 # being synthesised. Must run BEFORE remove_long_silence, which
                 # collapses those runs to 10 codes and would hide them.
                 if _STOP_ON_SILENCE_TOKENS > 0:
-                    codes, _n_cut = stop_at_long_silence(codes, max_run=_STOP_ON_SILENCE_TOKENS)
-                    if verbose and _n_cut:
-                        print(f"[tail-guard] cut {_n_cut} row(s) at the first "
-                              f">= {_STOP_ON_SILENCE_TOKENS}-code ({_STOP_ON_SILENCE_TOKENS * 0.02:.1f}s) silence run")
+                    _tg_stats: dict = {}
+                    codes, _n_cut = stop_at_long_silence(codes, max_run=_STOP_ON_SILENCE_TOKENS,
+                                                         stats=_tg_stats)
+                    # Always log (not only verbose): a silent no-op is otherwise
+                    # indistinguishable from the guard not being loaded at all.
+                    print(f"[tail-guard] enabled({_STOP_ON_SILENCE_TOKENS} codes="
+                          f"{_STOP_ON_SILENCE_TOKENS * 0.02:.1f}s) rows_cut={_n_cut} "
+                          f"longest_silence_run={_tg_stats.get('max_run', 0)} codes "
+                          f"({_tg_stats.get('max_run', 0) * 0.02:.1f}s)", flush=True)
 
                 # --- APPLY remove_long_silence BEFORE VOCODER ---
                 # This strips dead-air loop tokens (Token 52) before they waste s2mel and BigVGAN compute time.
