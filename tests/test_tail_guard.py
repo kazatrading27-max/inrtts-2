@@ -100,10 +100,11 @@ def test_guard_is_wired_before_remove_long_silence_and_env_gated():
     """remove_long_silence() collapses long silent runs to 10 codes, which would
     hide the very pattern the guard looks for - so the ordering matters."""
     src = (Path(__file__).resolve().parents[1] / "indextts" / "infer_v2.py").read_text(encoding="utf-8")
-    i_guard = src.index("stop_at_long_silence(codes")
+    i_guard = src.index("_n_cut = stop_at_long_silence(")
     i_rls = src.index("self.remove_long_silence(codes")
     assert i_guard < i_rls, "tail guard must run before remove_long_silence"
-    assert "if _STOP_ON_SILENCE_TOKENS > 0:" in src[i_guard - 200:i_guard], "must stay env-gated"
+    gate = src[i_guard - 220:i_guard]
+    assert "if _STOP_ON_SILENCE_TOKENS > 0 or _STOP_ON_REPEAT_TOKENS > 0:" in gate, "must stay env-gated"
 
 
 def test_stats_explain_a_no_op():
@@ -113,7 +114,8 @@ def test_stats_explain_a_no_op():
     body = [10] + [SILENT_TOKEN] * 40 + [11]
     out, n = stop_at_long_silence(codes([body]), max_run=100, stats=st)
     assert n == 0 and out is not None
-    assert st == {"rows_cut": 0, "max_run": 40}
+    assert st["rows_cut"] == 0 and st["max_run"] == 40
+    assert st["max_repeat"] >= 40, "the any-repeat stat must be reported too"
 
 
 def test_stats_report_a_cut():
@@ -121,3 +123,20 @@ def test_stats_report_a_cut():
     body = [10, 11] + [SILENT_TOKEN] * 120 + [99]
     out, n = stop_at_long_silence(codes([body]), max_run=100, stats=st)
     assert n == 1 and st["rows_cut"] == 1 and st["max_run"] == 120
+
+
+def test_repeat_mode_catches_a_stuck_code_that_is_not_52():
+    """This codec's pause may not be token 52 at all - a long run of ANY single
+    code is equally not speech, so it can be used as the stopping signal."""
+    body = [10, 11] + [777] * 120 + [20]
+    st = {}
+    out, n = stop_at_long_silence(codes([body]), max_run=0, max_repeat=100, stats=st)
+    assert n == 1
+    assert out[0].tolist() == [10, 11] + [777] * 10
+    assert st["max_repeat"] == 120
+
+
+def test_both_rules_off_returns_the_same_object():
+    c = codes([[1, 2, 3]])
+    out, n = stop_at_long_silence(c, max_run=0, max_repeat=0)
+    assert out is c and n == 0

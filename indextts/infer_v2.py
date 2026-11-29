@@ -44,6 +44,13 @@ try:
     _STOP_ON_SILENCE_TOKENS = int(os.environ.get("INDEXTTS_STOP_ON_SILENCE_TOKENS", "0") or 0)
 except (TypeError, ValueError):
     _STOP_ON_SILENCE_TOKENS = 0
+# Second, codec-agnostic rule: a long run of ANY identical code (a stuck code is
+# not speech - 100 codes = 2.0 s). Diagnostic value: with both enabled the log
+# shows whether token 52 actually forms the pause this model produces.
+try:
+    _STOP_ON_REPEAT_TOKENS = int(os.environ.get("INDEXTTS_STOP_ON_REPEAT_TOKENS", "0") or 0)
+except (TypeError, ValueError):
+    _STOP_ON_REPEAT_TOKENS = 0
 
 
 def set_seed(seed: int):
@@ -765,16 +772,19 @@ class IndexTTS2:
                 # Cutting here (before the vocoder) prevents that junk from ever
                 # being synthesised. Must run BEFORE remove_long_silence, which
                 # collapses those runs to 10 codes and would hide them.
-                if _STOP_ON_SILENCE_TOKENS > 0:
+                if _STOP_ON_SILENCE_TOKENS > 0 or _STOP_ON_REPEAT_TOKENS > 0:
                     _tg_stats: dict = {}
-                    codes, _n_cut = stop_at_long_silence(codes, max_run=_STOP_ON_SILENCE_TOKENS,
-                                                         stats=_tg_stats)
+                    codes, _n_cut = stop_at_long_silence(
+                        codes, max_run=_STOP_ON_SILENCE_TOKENS,
+                        max_repeat=_STOP_ON_REPEAT_TOKENS, stats=_tg_stats)
                     # Always log (not only verbose): a silent no-op is otherwise
                     # indistinguishable from the guard not being loaded at all.
-                    print(f"[tail-guard] enabled({_STOP_ON_SILENCE_TOKENS} codes="
-                          f"{_STOP_ON_SILENCE_TOKENS * 0.02:.1f}s) rows_cut={_n_cut} "
-                          f"longest_silence_run={_tg_stats.get('max_run', 0)} codes "
-                          f"({_tg_stats.get('max_run', 0) * 0.02:.1f}s)", flush=True)
+                    print(f"[tail-guard] enabled(silence={_STOP_ON_SILENCE_TOKENS} "
+                          f"repeat={_STOP_ON_REPEAT_TOKENS} codes) rows_cut={_n_cut} "
+                          f"longest_52_run={_tg_stats.get('max_run', 0)} "
+                          f"longest_any_repeat={_tg_stats.get('max_repeat', 0)} "
+                          f"(={(max(_tg_stats.get('max_run', 0), _tg_stats.get('max_repeat', 0))) * 0.02:.1f}s)",
+                          flush=True)
 
                 # --- APPLY remove_long_silence BEFORE VOCODER ---
                 # This strips dead-air loop tokens (Token 52) before they waste s2mel and BigVGAN compute time.
