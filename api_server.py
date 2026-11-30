@@ -441,7 +441,22 @@ def _default_args() -> argparse.Namespace:
         host="0.0.0.0", port=8002, model_dir="./checkpoints", device="auto", fp16=False,
         max_concurrency=1, queue_size=16, queue_timeout=120.0, deepspeed=False,
         accel=False, cuda_kernel=False, audiox_model="HKUSTAudio/AudioX-MAF", audiox_preload=False,
+        eos_bias=None,
     )
+
+def _default_eos_bias() -> float:
+    """Production EOS bias for requests that do not send one.
+
+    Order: --eos_bias CLI > INDEXTTS_EOS_LOGIT_BIAS env > 0 (off).
+    Resolved per request on purpose: reading the env only at model import time
+    already failed once on a live server, silently keeping bias 0.
+    """
+    cli = getattr(args, "eos_bias", None)
+    if cli is not None:
+        try: return float(cli)
+        except (TypeError, ValueError): pass
+    try: return float(os.environ.get("INDEXTTS_EOS_LOGIT_BIAS", "0") or 0)
+    except (TypeError, ValueError): return 0.0
 
 def _is_deepspeed_enabled() -> bool:
     global tts
@@ -755,6 +770,13 @@ def _extract_params(data: dict) -> dict:
     for key in ("top_p", "temperature", "length_penalty", "repetition_penalty",
                 "inference_cfg_rate", "eos_bias"):
         if key in data and data[key] is not None: params[key] = float(data[key])
+
+    # Resolve the production default HERE, per request, not at model import time.
+    # Measured 2026-11-30: a server whose model_v2 had the bias wired still ran at
+    # bias 0 because INDEXTTS_EOS_LOGIT_BIAS never reached that process (import-time
+    # read). Request field > --eos_bias CLI > INDEXTTS_EOS_LOGIT_BIAS env > 0.
+    if "eos_bias" not in params:
+        params["eos_bias"] = _default_eos_bias()
 
     if params.get("repetition_penalty", 10.0) <= 0: raise ValueError("repetition_penalty must be > 0")
     if params.get("temperature", 0.8) <= 0: raise ValueError("temperature must be > 0")
@@ -1118,6 +1140,7 @@ async def health_check():
         "status": "healthy", "model_loaded": True, "device": str(tts.device),
         "deepspeed": {"enabled": deepspeed_active, "max_mel_tokens_cap": ds_max_mel if deepspeed_active else None, "beam_search_supported": not deepspeed_active},
         "quality_presets": {"available": list(_QUALITY_PRESETS.keys())},
+        "eos_bias_default": _default_eos_bias(),
         "concurrency": {"max_concurrency": args.max_concurrency, "queue_size": args.queue_size, "queue_timeout": args.queue_timeout},
         "data_parallel_workers": my_world_size,
         "peer_ips": _worker_ips,
@@ -2173,6 +2196,7 @@ if __name__ == "__main__":
     parser.add_argument("--queue_size", type=int, default=int(os.environ.get("INDEXTTS_QUEUE_SIZE", "16")))
     parser.add_argument("--queue_timeout", type=float, default=float(os.environ.get("INDEXTTS_QUEUE_TIMEOUT", "120")))
     parser.add_argument("--deepspeed", action="store_true", help="Enable DeepSpeed GPT inference acceleration.")
+    parser.add_argument("--eos_bias", type=float, default=None, help="Default EOS logit bias for requests that do not send one (measured safe value: 3.0; overrides INDEXTTS_EOS_LOGIT_BIAS)")
     parser.add_argument("--accel", action="store_true")
     parser.add_argument("--cuda_kernel", action="store_true")
     parser.add_argument("--audiox_model", type=str, default=os.environ.get("AUDIOX_MODEL", "HKUSTAudio/AudioX-MAF"))

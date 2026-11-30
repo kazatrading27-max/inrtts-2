@@ -61,3 +61,56 @@ def test_api_accepts_eos_bias_as_a_float():
     api = (Path(__file__).resolve().parents[1] / "api_server.py").read_text(encoding="utf-8")
     assert '"eos_bias"' in api[api.index("for key in (\"top_p\""):][:400], \
         "eos_bias must be forwarded from the request into infer()"
+
+
+# --- the production default must survive a server that never saw the env ------
+# Measured 2026-11-30: a live server loaded the patched model (per-request
+# eos_bias=3 worked) yet served bias 0 for field-less requests, because the env
+# was only read at model import time. The API layer now resolves it per request.
+
+def _api_ns(monkeypatch, cli=None, env=None):
+    """Load api_server's helpers without importing the model stack."""
+    src = (Path(__file__).resolve().parents[1] / "api_server.py").read_text(encoding="utf-8")
+    start = src.index("def _default_args()")
+    end = src.index("def _is_deepspeed_enabled()")
+    ns = {"argparse": __import__("argparse"), "os": __import__("os")}
+    ns["args"] = __import__("argparse").Namespace(eos_bias=cli)
+    exec(src[start:end], ns)
+    if env is not None:
+        monkeypatch.setenv("INDEXTTS_EOS_LOGIT_BIAS", env)
+    else:
+        monkeypatch.delenv("INDEXTTS_EOS_LOGIT_BIAS", raising=False)
+    return ns
+
+
+def test_default_bias_off_when_nothing_is_configured(monkeypatch):
+    assert _api_ns(monkeypatch)["_default_eos_bias"]() == 0.0
+
+
+def test_default_bias_reads_the_env_at_request_time(monkeypatch):
+    assert _api_ns(monkeypatch, env="3.0")["_default_eos_bias"]() == 3.0
+
+
+def test_cli_flag_beats_the_env(monkeypatch):
+    assert _api_ns(monkeypatch, cli=2.0, env="3.0")["_default_eos_bias"]() == 2.0
+
+
+def test_garbage_env_falls_back_to_off(monkeypatch):
+    assert _api_ns(monkeypatch, env="not-a-number")["_default_eos_bias"]() == 0.0
+
+
+def test_extract_params_fills_the_default_and_keeps_an_explicit_request(monkeypatch):
+    api = (Path(__file__).resolve().parents[1] / "api_server.py").read_text(encoding="utf-8")
+    i = api.index("# Resolve the production default HERE")
+    block = api[i:i + 600]
+    assert 'if "eos_bias" not in params' in block
+    assert 'params["eos_bias"] = _default_eos_bias()' in block
+    # and the request field must win: the fill happens only when absent
+    j = api.index('for key in ("top_p", "temperature", "length_penalty", "repetition_penalty",')
+    assert j < i, "explicit request fields are parsed before the default is filled"
+
+
+def test_health_reports_the_effective_default():
+    api = (Path(__file__).resolve().parents[1] / "api_server.py").read_text(encoding="utf-8")
+    assert '"eos_bias_default": _default_eos_bias()' in api, \
+        "GET /health must expose the default so it can be verified without audio"
