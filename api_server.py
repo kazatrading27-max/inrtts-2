@@ -751,7 +751,9 @@ def _extract_params(data: dict) -> dict:
     for key in ("interval_silence", "max_text_tokens_per_segment", "num_beams", "top_k", "max_mel_tokens", "diffusion_steps", "seed"):
         if key in data and data[key] is not None: params[key] = int(data[key])
 
-    for key in ("top_p", "temperature", "length_penalty", "repetition_penalty", "inference_cfg_rate"):
+    # eos_bias: per-request EOS logit bias (see indextts/gpt/model_v2.py); 0 = off.
+    for key in ("top_p", "temperature", "length_penalty", "repetition_penalty",
+                "inference_cfg_rate", "eos_bias"):
         if key in data and data[key] is not None: params[key] = float(data[key])
 
     if params.get("repetition_penalty", 10.0) <= 0: raise ValueError("repetition_penalty must be > 0")

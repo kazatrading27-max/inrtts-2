@@ -1,11 +1,12 @@
 import functools
+import os
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 import transformers
-from transformers import GPT2Config, LogitsProcessorList
+from transformers import GPT2Config, LogitsProcessorList, LogitsProcessor
 from indextts.gpt.transformers_gpt2 import GPT2PreTrainedModel, GPT2Model
 
 # from transformers import GPT2Config, GPT2PreTrainedModel, LogitsProcessorList
@@ -40,6 +41,31 @@ class ResBlock(nn.Module):
 
     def forward(self, x):
         return F.relu(self.net(x) + x)
+
+
+# --- Optional EOS logit bias (2026-11-30) -----------------------------------
+# Measured on the live server: the tail defect is NOT a run of silence code 52
+# (remove_long_silence already collapses those) and not a run of any single code,
+# so a code-id rule cannot find the pause. The remaining model-level lever is the
+# stop decision itself: add a constant to the stop token's logit so the model's
+# own EOS wins earlier. Per-request `eos_bias` overrides the env default.
+# 0.0 = off (default: behaviour identical to before).
+try:
+    _EOS_LOGIT_BIAS = float(os.environ.get("INDEXTTS_EOS_LOGIT_BIAS", "0") or 0)
+except (TypeError, ValueError):
+    _EOS_LOGIT_BIAS = 0.0
+
+
+class _EosBiasLogitsProcessor(LogitsProcessor):
+    """scores[:, stop_id] += delta at every generation step."""
+
+    def __init__(self, stop_id: int, delta: float):
+        self.stop_id = int(stop_id)
+        self.delta = float(delta)
+
+    def __call__(self, input_ids, scores):
+        scores[:, self.stop_id] = scores[:, self.stop_id] + self.delta
+        return scores
 
 
 class GPT2InferenceModel(GPT2PreTrainedModel):
@@ -760,6 +786,15 @@ class UnifiedVoice(nn.Module):
             attention_mask = F.pad(attention_mask, (0, input_tokens.shape[1]), value=1)
         trunc_index = inputs.shape[1]
         logits_processor = LogitsProcessorList()
+        # Optional: advance the model's own stop decision (see _EOS_LOGIT_BIAS).
+        _eos_delta = hf_generate_kwargs.pop("eos_bias", None)
+        try:
+            _eos_delta = float(_eos_delta) if _eos_delta is not None else _EOS_LOGIT_BIAS
+        except (TypeError, ValueError):
+            _eos_delta = _EOS_LOGIT_BIAS
+        if _eos_delta:
+            logits_processor.append(_EosBiasLogitsProcessor(self.stop_mel_token, _eos_delta))
+            print(f"[eos-bias] active: +{_eos_delta:g} on stop token {self.stop_mel_token}", flush=True)
         if typical_sampling:
             # employ custom typical sampling
             if not (typical_mass > 0.0 and typical_mass < 1.0):
