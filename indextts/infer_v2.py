@@ -745,10 +745,13 @@ class IndexTTS2:
                 _chars = sum(len(_t.lstrip("▁")) for _t in sent)
                 if _chars >= 4:
                     num_codes = max(20, int(round(_chars / _dur_cps * 50.0)))
+                    # emb() needs a LongTensor, not an int (measured: TypeError
+                    # "indices must be Tensor, not int"). Shape (1,) = batch 1.
+                    num_codes = torch.tensor([num_codes], device=text_tokens.device, dtype=torch.long)
                     seg_use_speed = True
                     if verbose:
                         print(f"Duration target: {_chars} chars / {_dur_cps:g} cps "
-                              f"-> {num_codes} codes ({num_codes * 0.02:.2f}s)", flush=True)
+                              f"-> {int(num_codes.item())} codes ({int(num_codes.item()) * 0.02:.2f}s)", flush=True)
 
             # ------------------------------------------------------
 
