@@ -1331,10 +1331,12 @@ async def _speech_response_from_payload(data: dict | BaseModel, *, text_field: s
         result = infer_record["result"]
         if result is None: return JSONResponse(status_code=500, content={"error": "Synthesis failed"})
         sr, wav = result
-        # Detect on the RAW waveform: trim_audio_array compresses internal
-        # silence to 200 ms, which would erase the very gap we look for.
-        suspect = _EOS_RETRY_MIN_GAP_S > 0 and _is_suspect_take(wav, sr, text)
-        if data.get("trim_silence", True): wav = trim_audio_array(wav, sr)
+        # Keep the raw take: trim_audio_array compresses internal silence to
+        # 200 ms, which erases the gap the detector looks for. Score the raw
+        # audio, trim only what is returned.
+        raw0 = wav
+        suspect = _EOS_RETRY_MIN_GAP_S > 0 and _is_suspect_take(raw0, sr, text)
+        wav = trim_audio_array(raw0, sr) if data.get("trim_silence", True) else raw0
 
         # Retry rule: if the take shows pause-then-resume, re-draw the line at
         # the SAME bias with a fresh seed and keep whichever take is cleaner.
@@ -1343,9 +1345,9 @@ async def _speech_response_from_payload(data: dict | BaseModel, *, text_field: s
         retry_parts = []
         if suspect:
             base_seed = params.get("seed")
-            raw0, score0 = wav, _raw_pause_resume(wav, sr)
-            rate0 = _speech_rate_chars_per_sec(wav, sr, text)
-            best_raw, best_score = wav, score0
+            score0 = _raw_pause_resume(raw0, sr)
+            rate0 = _speech_rate_chars_per_sec(raw0, sr, text)
+            best_raw, best_score = raw0, score0
             for attempt in range(1, max(1, _EOS_RETRY_MAX_RETRIES) + 1):
                 retry_params = dict(params)
                 retry_params["seed"] = None if base_seed is None else (int(base_seed) + attempt) % (2 ** 31 - 1)
@@ -1353,7 +1355,7 @@ async def _speech_response_from_payload(data: dict | BaseModel, *, text_field: s
                     r2 = await _guarded_infer(text.strip(), spk_audio_prompt, _unique_output_path(), retry_params)
                     if r2["result"] is None: continue
                     sr2, wav2 = r2["result"]
-                    score2 = _raw_pause_resume(wav2, sr2)   # score BEFORE trimming
+                    score2 = _raw_pause_resume(wav2, sr2)   # score the RAW retry
                 except Exception as e:
                     logger.warning(f"EOS retry {attempt} failed: {e}")
                     continue
@@ -1362,10 +1364,8 @@ async def _speech_response_from_payload(data: dict | BaseModel, *, text_field: s
                     best_raw, best_score = wav2, score2
                 if score2 < _EOS_RETRY_MIN_TAIL_S:
                     break
-            if best_raw is not wav and data.get("trim_silence", True):
-                wav = trim_audio_array(best_raw, sr)   # re-trim the winning retry
-            elif best_raw is not wav:
-                wav = best_raw
+            if best_raw is not raw0:
+                wav = trim_audio_array(best_raw, sr) if data.get("trim_silence", True) else best_raw
             logger.warning(f"EOS retry: pause-resume {score0:.2f}s > {_EOS_RETRY_MIN_TAIL_S:.2f}s "
                            f"(rate {rate0:.2f} chars/s, seed {base_seed}); attempts {retry_parts or 'none'}; "
                            f"kept {best_score:.2f}s")

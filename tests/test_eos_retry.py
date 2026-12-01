@@ -102,8 +102,23 @@ def test_measured_reference_values():
 def test_detection_happens_before_trimming():
     """trim_audio_array compresses internal silence to 200 ms."""
     i = _API.index("suspect = _EOS_RETRY_MIN_GAP_S > 0 and _is_suspect_take(")
-    trim = _API.index("wav = trim_audio_array(wav, sr)")
+    trim = _API.index("wav = trim_audio_array(raw0, sr)")
     assert i < trim, "detect on raw audio, then trim"
+
+
+def test_baseline_score_is_the_raw_take_not_the_trimmed_one():
+    """Regression: the retry once ran 3x and still returned the runaway.
+
+    score0 was computed from the already-trimmed wav, which scores ~0.00, so no
+    retry could ever be 'strictly cleaner' and the fix silently did nothing.
+    Verified live (server 3af5ed): L04 took 56 s and still returned 6.46 s.
+    """
+    block = _API[_API.index("if suspect:"):][:900]
+    assert "score0 = _raw_pause_resume(raw0, sr)" in block, \
+        "the baseline must be scored from raw0"
+    assert "_raw_pause_resume(wav," not in block, "never score the trimmed take"
+    # and the comparison that decides whether to keep a retry
+    assert "best_raw, best_score = raw0, score0" in block
 
 
 def test_retry_keeps_the_base_bias_and_only_changes_the_seed():
