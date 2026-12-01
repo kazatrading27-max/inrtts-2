@@ -332,7 +332,7 @@ import soundfile as sf
 import librosa
 
 from fastapi import FastAPI, Body, Response, UploadFile, File, Form, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, HTMLResponse, FileResponse
+from fastapi.responses import JSONResponse, HTMLResponse, FileResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 from contextlib import asynccontextmanager
@@ -1372,7 +1372,22 @@ async def _speech_response_from_payload(data: dict | BaseModel, *, text_field: s
         logger.info(f"TTS completed: {len(text)} chars, queue={infer_record['queue_time']:.2f}s, infer={infer_record['infer_time']:.2f}s, format: {output_format}")
         audio_bytes, media_type = _encode_audio(wav, sr, output_format)
         effective_max_mel = params.get("max_mel_tokens", 1500)
-        return Response(content=audio_bytes, media_type=media_type, headers={"X-IndexTTS-Voice": str(voice_label), "X-IndexTTS-Sample-Rate": str(sr), "X-IndexTTS-Queue-Time": f"{infer_record['queue_time']:.3f}", "X-IndexTTS-Infer-Time": f"{infer_record['infer_time']:.3f}", "X-IndexTTS-Total-Time": f"{infer_record['total_time']:.3f}", "X-IndexTTS-Output-Format": output_format, "X-IndexTTS-DeepSpeed": str(_is_deepspeed_enabled()), "X-IndexTTS-Rank": str(my_rank), "X-IndexTTS-Effective-Max-Mel-Tokens": str(effective_max_mel)})
+        # Send headers first, then the audio body.
+        #
+        # Why: a cloudflared quick tunnel aborts a response that has not sent its
+        # FIRST byte within ~100 s (seen as HTTP 524 on a retried line).
+        # Starlette's StreamingResponse writes http.response.start before it
+        # pulls the first chunk (verified: headers at 0.00 s, body at 1.02 s for
+        # a 1 s body), so the tunnel is satisfied while the payload is still in
+        # flight. Generation has already completed here — this protects the long
+        # TAIL of a request (retried lines), not generation itself, which the dub
+        # job queue covers separately.
+        _hdr = {"X-IndexTTS-Voice": str(voice_label), "X-IndexTTS-Sample-Rate": str(sr), "X-IndexTTS-Queue-Time": f"{infer_record['queue_time']:.3f}", "X-IndexTTS-Infer-Time": f"{infer_record['infer_time']:.3f}", "X-IndexTTS-Total-Time": f"{infer_record['total_time']:.3f}", "X-IndexTTS-Output-Format": output_format, "X-IndexTTS-DeepSpeed": str(_is_deepspeed_enabled()), "X-IndexTTS-Rank": str(my_rank), "X-IndexTTS-Effective-Max-Mel-Tokens": str(effective_max_mel)}
+        if os.environ.get("INDEXTTS_STREAM_BODY", "1") == "1":
+            def _body_iter():
+                yield audio_bytes
+            return StreamingResponse(_body_iter(), media_type=media_type, headers=_hdr)
+        return Response(content=audio_bytes, media_type=media_type, headers=_hdr)
     except TimeoutError as e: return JSONResponse(status_code=429, content={"error": str(e)})
     except Exception as e:
         logger.error(f"TTS failed: {e}"); traceback.print_exc()
