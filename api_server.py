@@ -862,7 +862,7 @@ def _extract_params(data: dict) -> dict:
 
     # eos_bias: per-request EOS logit bias (see indextts/gpt/model_v2.py); 0 = off.
     for key in ("top_p", "temperature", "length_penalty", "repetition_penalty",
-                "inference_cfg_rate", "eos_bias"):
+                "inference_cfg_rate", "eos_bias", "duration_target_cps"):
         if key in data and data[key] is not None: params[key] = float(data[key])
 
     # Resolve the production default HERE, per request, not at model import time.

@@ -51,6 +51,15 @@ try:
     _STOP_ON_REPEAT_TOKENS = int(os.environ.get("INDEXTTS_STOP_ON_REPEAT_TOKENS", "0") or 0)
 except (TypeError, ValueError):
     _STOP_ON_REPEAT_TOKENS = 0
+# Duration-targeted stop: hand the AR loop a mel-token count estimated from the
+# text at this characters-per-second rate. The T2S module was trained with a
+# duration target (the official paper zeroes it 30% of the time), so this is an
+# in-distribution conditioning signal, not a hard truncation. Amharic measured
+# median ~7.6 c/s on real scene lines. 0 = off (previous behaviour).
+try:
+    _DURATION_TARGET_CPS = float(os.environ.get("INDEXTTS_DURATION_TARGET_CPS", "0") or 0)
+except (TypeError, ValueError):
+    _DURATION_TARGET_CPS = 0.0
 
 
 def set_seed(seed: int):
@@ -641,6 +650,11 @@ class IndexTTS2:
         num_beams = generation_kwargs.pop("num_beams", 3)
         repetition_penalty = generation_kwargs.pop("repetition_penalty", 10.0)
         max_mel_tokens = generation_kwargs.pop("max_mel_tokens", 1500)
+        # Per-request duration-target rate (0 = fall back to the env default).
+        try:
+            _dur_cps_req = float(generation_kwargs.pop("duration_target_cps", 0) or 0)
+        except (TypeError, ValueError):
+            _dur_cps_req = 0.0
         # --- QUALITY LEVERS (now runtime-configurable, previously hardcoded) ---
         # diffusion_steps: CFM vocoder solver steps. 25 = speed default; 32 =
         # production sweet spot; 40 = last audible gains. Higher = crisper,
@@ -712,6 +726,30 @@ class IndexTTS2:
                 seg_target_dur = float(target_dur) * (seg_text_lens[seg_idx] / total_text_tokens)
             num_codes = None          # never clamp GPT
             seg_use_speed = False     # GPT forward always natural
+            # --- DURATION-TARGETED STOP (paper-native; opt-in, default off) ---
+            # The T2S module was TRAINED with a duration target: the paper drops
+            # the duration input to zero 30% of the time, so conditioned and
+            # free-form generation are both in-distribution. This fork disables
+            # the target and only rescales the vocoder afterwards, so the AR loop
+            # receives no length signal at all. Measured consequence: on some
+            # (text, seed) pairs it keeps emitting codes after the last word --
+            # the trailing tail.
+            # INDEXTTS_DURATION_TARGET_CPS > 0 passes a token count estimated
+            # from the text at that characters-per-second rate (Amharic median
+            # ~7.6 c/s on real scene lines). It is a conditioning HINT the model
+            # was trained to honour, not a hard cap, so a slightly low value
+            # does not truncate the way max_mel_tokens does.
+            # 0 = previous behaviour, byte-identical.
+            _dur_cps = _dur_cps_req if _dur_cps_req > 0 else _DURATION_TARGET_CPS
+            if _dur_cps > 0:
+                _chars = sum(len(_t.lstrip("▁")) for _t in sent)
+                if _chars >= 4:
+                    num_codes = max(20, int(round(_chars / _dur_cps * 50.0)))
+                    seg_use_speed = True
+                    if verbose:
+                        print(f"Duration target: {_chars} chars / {_dur_cps:g} cps "
+                              f"-> {num_codes} codes ({num_codes * 0.02:.2f}s)", flush=True)
+
             # ------------------------------------------------------
 
             m_start_time = time.perf_counter()
