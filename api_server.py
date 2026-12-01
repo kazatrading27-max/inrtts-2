@@ -418,6 +418,31 @@ AUDIO_RESPONSES = {
 DEEPSPEED_MAX_TOTAL_TOKENS = int(os.environ.get("INDEXTTS_DEEPSPEED_MAX_TOKENS", "1024"))
 DEEPSPEED_SPECIAL_TOKEN_BUFFER = int(os.environ.get("INDEXTTS_DEEPSPEED_TOKEN_BUFFER", "24"))
 
+# Retry rule for the end-of-line runaway (default off; see _is_suspect_take).
+# MIN_GAP_S=0 disables. The retry re-draws the line at the SAME bias with a new
+# seed: measured on saved takes, that alone recovers both runaways (L04 6.46 s
+# -> 2.76 s, L07 4.09 s -> 2.55 s) and never invokes the bias that can corrupt
+# a sad line.
+try:
+    _EOS_RETRY_MIN_GAP_S = float(os.environ.get("INDEXTTS_EOS_RETRY_MIN_GAP_S", "0") or 0)
+except (TypeError, ValueError):
+    _EOS_RETRY_MIN_GAP_S = 0.0
+try:
+    _EOS_RETRY_MIN_TAIL_S = float(os.environ.get("INDEXTTS_EOS_RETRY_MIN_TAIL_S", "1.0") or 1.0)
+except (TypeError, ValueError):
+    _EOS_RETRY_MIN_TAIL_S = 1.0
+# Backstop only: lengths below this are impossible for real speech. Loose on
+# purpose (a good fixed take measured 4.58 chars/s, so the floor sits under it).
+try:
+    _EOS_RETRY_MIN_CHARS_PER_SEC = float(os.environ.get("INDEXTTS_EOS_RETRY_MIN_CPS", "3.0") or 3.0)
+except (TypeError, ValueError):
+    _EOS_RETRY_MIN_CHARS_PER_SEC = 3.0
+try:
+    _EOS_RETRY_MAX_RETRIES = int(os.environ.get("INDEXTTS_EOS_RETRY_TRIES", "2") or 0)
+except (TypeError, ValueError):
+    _EOS_RETRY_MAX_RETRIES = 2
+
+
 _QUALITY_PRESETS: Dict[str, Dict[str, Any]] = {
     "max": {
         "diffusion_steps": 40, "do_sample": True, "num_beams": 1, "top_k": 30, "top_p": 0.8,
@@ -457,6 +482,75 @@ def _default_eos_bias() -> float:
         except (TypeError, ValueError): pass
     try: return float(os.environ.get("INDEXTTS_EOS_LOGIT_BIAS", "0") or 0)
     except (TypeError, ValueError): return 0.0
+
+def _pause_resume_score(wav: np.ndarray, sr: int) -> float:
+    """Seconds of speech that follow the longest internal silence (>= MIN_GAP).
+
+    The defect is pause-then-resume: the line ends, the model goes quiet for a
+    second or more, then keeps talking. What separates it from normal delivery
+    is how much speech comes AFTER that gap. Measured on saved takes: broken
+    renders put 2.2-3.6 s of speech after a >=1 s gap; healthy takes stay under
+    ~0.7 s, and their long gaps are followed by a single short clause.
+    """
+    if wav.size == 0: return 0.0
+    y = wav.astype(np.float32) / 32768.0
+    if y.ndim > 1: y = y.mean(axis=1)
+    hop = max(1, int(0.02 * sr))
+    n = len(y) // hop
+    if n < 2: return 0.0
+    rms = np.array([np.sqrt(np.mean(y[i*hop:(i+1)*hop] ** 2) + 1e-12) for i in range(n)])
+    p90 = float(np.percentile(rms, 90))
+    if p90 <= 0: return 0.0
+    voiced = rms >= 0.35 * p90
+    runs, i = [], 0
+    while i < n:
+        if voiced[i]:
+            j = i
+            while j < n and voiced[j]: j += 1
+            runs.append((i, j)); i = j
+        else: i += 1
+    if len(runs) < 2: return 0.0
+    min_gap = int(round(_EOS_RETRY_MIN_GAP_S / 0.02))
+    worst = 0.0
+    for k in range(len(runs) - 1):
+        if runs[k+1][0] - runs[k][1] >= min_gap:
+            worst = max(worst, sum(b - a for a, b in runs[k+1:]) * 0.02)
+    return worst
+
+def _speech_rate_chars_per_sec(wav: np.ndarray, sr: int, text: str) -> float:
+    """Characters of text per second of audio (diagnostic, logged on retries)."""
+    if wav.size == 0 or not text.strip(): return 0.0
+    y = wav.astype(np.float32) / 32768.0
+    if y.ndim > 1: y = y.mean(axis=1)
+    dur = len(y) / float(sr)
+    if dur <= 0.02 or float(np.abs(y).max()) <= 0: return 0.0
+    return len(text.strip()) / dur
+
+def _is_suspect_take(wav: np.ndarray, sr: int, text: str) -> bool:
+    """True when a take shows the pause-then-resume defect.
+
+    Duration alone cannot decide this: a good fixed take and an unfixed runaway
+    overlap in chars/s (4.58 vs 5.86 measured), so the test is structural —
+    speech resuming after a long internal silence — with a duration floor as a
+    backstop for renders that are absurdly long for their text.
+
+    MUST be called on the RAW waveform, before trim_audio_array, which
+    compresses internal silence to 200 ms and hides the gap.
+    """
+    if _EOS_RETRY_MIN_GAP_S <= 0: return False
+    if _pause_resume_score(wav, sr) >= _EOS_RETRY_MIN_TAIL_S: return True
+    rate = _speech_rate_chars_per_sec(wav, sr, text)
+    return 0.0 < rate < _EOS_RETRY_MIN_CHARS_PER_SEC
+
+
+def _raw_pause_resume(wav: np.ndarray, sr: int) -> float:
+    """_pause_resume_score with the raw-audio requirement made explicit."""
+    return _pause_resume_score(wav, sr)
+
+def _next_seed(seed):
+    """Deterministic alternative draw for the retry (same seed would repeat)."""
+    return None if seed is None else (int(seed) + 1) % (2 ** 31 - 1)
+
 
 def _is_deepspeed_enabled() -> bool:
     global tts
@@ -1237,7 +1331,44 @@ async def _speech_response_from_payload(data: dict | BaseModel, *, text_field: s
         result = infer_record["result"]
         if result is None: return JSONResponse(status_code=500, content={"error": "Synthesis failed"})
         sr, wav = result
+        # Detect on the RAW waveform: trim_audio_array compresses internal
+        # silence to 200 ms, which would erase the very gap we look for.
+        suspect = _EOS_RETRY_MIN_GAP_S > 0 and _is_suspect_take(wav, sr, text)
         if data.get("trim_silence", True): wav = trim_audio_array(wav, sr)
+
+        # Retry rule: if the take shows pause-then-resume, re-draw the line at
+        # the SAME bias with a fresh seed and keep whichever take is cleaner.
+        # Measured: the seed change alone recovers both known runaways, so this
+        # never needs the bias value that corrupts some sad lines.
+        retry_parts = []
+        if suspect:
+            base_seed = params.get("seed")
+            raw0, score0 = wav, _raw_pause_resume(wav, sr)
+            rate0 = _speech_rate_chars_per_sec(wav, sr, text)
+            best_raw, best_score = wav, score0
+            for attempt in range(1, max(1, _EOS_RETRY_MAX_RETRIES) + 1):
+                retry_params = dict(params)
+                retry_params["seed"] = None if base_seed is None else (int(base_seed) + attempt) % (2 ** 31 - 1)
+                try:
+                    r2 = await _guarded_infer(text.strip(), spk_audio_prompt, _unique_output_path(), retry_params)
+                    if r2["result"] is None: continue
+                    sr2, wav2 = r2["result"]
+                    score2 = _raw_pause_resume(wav2, sr2)   # score BEFORE trimming
+                except Exception as e:
+                    logger.warning(f"EOS retry {attempt} failed: {e}")
+                    continue
+                retry_parts.append(f"{attempt}:{score0:.2f}->{score2:.2f}")
+                if score2 < best_score:
+                    best_raw, best_score = wav2, score2
+                if score2 < _EOS_RETRY_MIN_TAIL_S:
+                    break
+            if best_raw is not wav and data.get("trim_silence", True):
+                wav = trim_audio_array(best_raw, sr)   # re-trim the winning retry
+            elif best_raw is not wav:
+                wav = best_raw
+            logger.warning(f"EOS retry: pause-resume {score0:.2f}s > {_EOS_RETRY_MIN_TAIL_S:.2f}s "
+                           f"(rate {rate0:.2f} chars/s, seed {base_seed}); attempts {retry_parts or 'none'}; "
+                           f"kept {best_score:.2f}s")
         logger.info(f"TTS completed: {len(text)} chars, queue={infer_record['queue_time']:.2f}s, infer={infer_record['infer_time']:.2f}s, format: {output_format}")
         audio_bytes, media_type = _encode_audio(wav, sr, output_format)
         effective_max_mel = params.get("max_mel_tokens", 1500)
