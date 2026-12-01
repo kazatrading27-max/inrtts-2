@@ -78,4 +78,6 @@ def test_request_field_is_forwarded_by_the_api():
 def test_conditional_path_needs_a_positive_target():
     """inference_speech asserts num_codes > 0 when use_speed; never pass None."""
     i = _INF.index("num_codes = max(20,")
-    assert "seg_use_speed = True" in _INF[i:i + 200]
+    block = _INF[i:i + 600]
+    assert "seg_use_speed = True" in block
+    assert "torch.tensor([num_codes]" in block,         "emb() rejects a python int; the target must be a LongTensor"
