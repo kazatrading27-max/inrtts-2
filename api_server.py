@@ -1347,7 +1347,14 @@ async def _speech_response_from_payload(data: dict | BaseModel, *, text_field: s
             base_seed = params.get("seed")
             score0 = _raw_pause_resume(raw0, sr)
             rate0 = _speech_rate_chars_per_sec(raw0, sr, text)
-            best_raw, best_score = raw0, score0
+            # A take can be bad for TWO reasons: speech resuming after a long
+            # silence (score0 > 0) or continuous over-generation (score0 == 0 but
+            # too few chars/sec). Measured 2026-12-03: the "shout" conditioning
+            # (angry .5 + hate .3) emitted 16.09 s for a 4.9 s line with NO
+            # internal pause, so a pause-only comparison kept the bad take even
+            # though the retry was shorter. Rank by (still-suspect, pause, -rate).
+            best_raw, best_score, best_rate = raw0, score0, rate0
+            best_bad = _is_suspect_take(raw0, sr, text)
             for attempt in range(1, max(1, _EOS_RETRY_MAX_RETRIES) + 1):
                 retry_params = dict(params)
                 retry_params["seed"] = None if base_seed is None else (int(base_seed) + attempt) % (2 ** 31 - 1)
@@ -1356,19 +1363,24 @@ async def _speech_response_from_payload(data: dict | BaseModel, *, text_field: s
                     if r2["result"] is None: continue
                     sr2, wav2 = r2["result"]
                     score2 = _raw_pause_resume(wav2, sr2)   # score the RAW retry
+                    rate2 = _speech_rate_chars_per_sec(wav2, sr2, text)
+                    bad2 = _is_suspect_take(wav2, sr2, text)
                 except Exception as e:
                     logger.warning(f"EOS retry {attempt} failed: {e}")
                     continue
                 retry_parts.append(f"{attempt}:{score0:.2f}->{score2:.2f}")
                 if score2 < best_score:
                     best_raw, best_score = wav2, score2
-                if score2 < _EOS_RETRY_MIN_TAIL_S:
+                if (bad2, score2, -rate2) < (best_bad, best_score, -best_rate):
+                    best_raw, best_score, best_rate, best_bad = wav2, score2, rate2, bad2
+                if not bad2:
                     break
             if best_raw is not raw0:
                 wav = trim_audio_array(best_raw, sr) if data.get("trim_silence", True) else best_raw
             logger.warning(f"EOS retry: pause-resume {score0:.2f}s > {_EOS_RETRY_MIN_TAIL_S:.2f}s "
                            f"(rate {rate0:.2f} chars/s, seed {base_seed}); attempts {retry_parts or 'none'}; "
-                           f"kept {best_score:.2f}s")
+                           f"kept {best_score:.2f}s (rate {best_rate:.2f} chars/s, "
+                           f"suspect={best_bad})")
         logger.info(f"TTS completed: {len(text)} chars, queue={infer_record['queue_time']:.2f}s, infer={infer_record['infer_time']:.2f}s, format: {output_format}")
         audio_bytes, media_type = _encode_audio(wav, sr, output_format)
         effective_max_mel = params.get("max_mel_tokens", 1500)

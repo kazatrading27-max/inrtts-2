@@ -118,7 +118,7 @@ def test_baseline_score_is_the_raw_take_not_the_trimmed_one():
         "the baseline must be scored from raw0"
     assert "_raw_pause_resume(wav," not in block, "never score the trimmed take"
     # and the comparison that decides whether to keep a retry
-    assert "best_raw, best_score = raw0, score0" in block
+    assert "best_raw, best_score, best_rate = raw0, score0, rate0" in block
 
 
 def test_retry_keeps_the_base_bias_and_only_changes_the_seed():
