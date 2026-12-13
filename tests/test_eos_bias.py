@@ -106,7 +106,7 @@ def test_extract_params_fills_the_default_and_keeps_an_explicit_request(monkeypa
     assert 'if "eos_bias" not in params' in block
     assert 'params["eos_bias"] = _default_eos_bias()' in block
     # and the request field must win: the fill happens only when absent
-    j = api.index('for key in ("top_p", "temperature", "length_penalty", "repetition_penalty",')
+    j = api.index('for key in ("top_p", "min_p", "temperature", "length_penalty",')
     assert j < i, "explicit request fields are parsed before the default is filled"
 
 
