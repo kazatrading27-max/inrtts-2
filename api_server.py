@@ -714,6 +714,7 @@ class SpeechParams(BaseModel):
     do_sample: bool = Field(True, description="Enable sampling for natural variation. Set to False for deterministic, consistent output (greedy decoding).")
     top_k: int = Field(30, ge=1, le=100, description="Top-K sampling parameter.")
     top_p: float = Field(0.8, ge=0.0, le=1.0, description="Top-P sampling parameter.")
+    min_p: Optional[float] = Field(None, ge=0.0, le=1.0, description="Min-P sampling floor (0-1). Only effective when do_sample=True and num_beams=1; greedy/DeepSpeed ignores it.")
     temperature: float = Field(0.8, gt=0.0, le=2.0, description="Sampling temperature.")
     max_mel_tokens: int = Field(1500, ge=100, le=3000, description="Maximum generated mel token count. Auto-capped under DeepSpeed.")
     length_penalty: float = Field(0.0, ge=0.0, le=2.0, description="Length penalty. (Ignored under DeepSpeed)")
@@ -861,7 +862,7 @@ def _extract_params(data: dict) -> dict:
         if key in data and data[key] is not None: params[key] = int(data[key])
 
     # eos_bias: per-request EOS logit bias (see indextts/gpt/model_v2.py); 0 = off.
-    for key in ("top_p", "temperature", "length_penalty", "repetition_penalty",
+    for key in ("top_p", "min_p", "temperature", "length_penalty", "repetition_penalty",
                 "inference_cfg_rate", "eos_bias", "duration_target_cps"):
         if key in data and data[key] is not None: params[key] = float(data[key])
 
@@ -875,6 +876,7 @@ def _extract_params(data: dict) -> dict:
     if params.get("repetition_penalty", 10.0) <= 0: raise ValueError("repetition_penalty must be > 0")
     if params.get("temperature", 0.8) <= 0: raise ValueError("temperature must be > 0")
     if "top_p" in params and not 0 <= params["top_p"] <= 1: raise ValueError("top_p must be between 0 and 1")
+    if "min_p" in params and not 0 <= params["min_p"] <= 1: raise ValueError("min_p must be between 0 and 1")
 
     if "seed" in params:
         seed_val = params["seed"]

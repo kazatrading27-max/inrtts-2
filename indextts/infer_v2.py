@@ -251,6 +251,12 @@ class IndexTTS2:
             "center": False
         }
         self.mel_fn = lambda x: mel_spectrogram(x, **mel_fn_args)
+        # Exact mel-frames per 50 Hz semantic code: sr / (hop * 50).
+        # 22050/(256*50) = 1.72265625; the old 1.72 drifted ~0.15 % (~45 ms/30 s).
+        # Note: when a target duration is given, this factor cancels in the ratio.
+        _sp = self.cfg.s2mel["preprocess_params"]["spect_params"]
+        self.mel_frames_per_code = float(self.cfg.s2mel["preprocess_params"]["sr"]) / (
+            float(_sp["hop_length"]) * 50.0)
 
         # 缓存参考音频：
         self.cache_spk_cond = None
@@ -645,6 +651,7 @@ class IndexTTS2:
         top_p = generation_kwargs.pop("top_p", 0.8)
         top_k = generation_kwargs.pop("top_k", 30)
         temperature = generation_kwargs.pop("temperature", 0.8)
+        min_p = generation_kwargs.pop("min_p", None)   # None = disabled (Warper skipped)
         autoregressive_batch_size = 1
         length_penalty = generation_kwargs.pop("length_penalty", 0.0)
         num_beams = generation_kwargs.pop("num_beams", 3)
@@ -781,6 +788,7 @@ class IndexTTS2:
                         do_sample=do_sample,
                         top_p=top_p,
                         top_k=top_k,
+                        min_p=min_p,
                         temperature=temperature,
                         num_return_sequences=autoregressive_batch_size,
                         length_penalty=length_penalty,
@@ -872,15 +880,15 @@ class IndexTTS2:
                     if seg_target_dur is not None and seg_target_dur > 0:
                         _hop = self.cfg.s2mel['preprocess_params']['spect_params']['hop_length']
                         _sr = self.cfg.s2mel['preprocess_params']['sr']
-                        _base_frames = code_lens.float() * 1.72
+                        _base_frames = code_lens.float() * self.mel_frames_per_code
                         _est_sec = (_base_frames * _hop).float() / float(_sr)
                         if _est_sec > 1e-3:
                             _ratio = seg_target_dur / _est_sec.item()
                             target_lengths = (_base_frames * _ratio).clamp(min=1.0).long()
                         else:
-                            target_lengths = (code_lens * 1.72).long()
+                            target_lengths = (code_lens * self.mel_frames_per_code).long()
                     else:
-                        target_lengths = (code_lens * 1.72).long()
+                        target_lengths = (code_lens * self.mel_frames_per_code).long()
 
                     cond = self.s2mel.models['length_regulator'](S_infer,
                                                                  ylens=target_lengths,
